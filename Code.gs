@@ -255,56 +255,144 @@ function readAll_(sh) {
   return out;
 }
 
-function buildSnapshot() {
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(5000)) throw new Error('Another build is running');
-  try {
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
-    var books = [ss];
-    (CFG.EXTRA_SPREADSHEET_IDS || []).forEach(function (id) { if (id) books.push(SpreadsheetApp.openById(id)); });
-    var opsAcc = opsNew_(), uncAcc = uncNew_(), rounds = null, sources = [];
-    books.forEach(function (book, bi) {
-      var tz = book.getSpreadsheetTimeZone();
-      var fmt = function (d) { return Utilities.formatDate(d, tz, 'yyyy-MM-dd'); };
-      var sd = findSheet_(book, CFG.SHEETS.delivery), su = findSheet_(book, CFG.SHEETS.unconfirmed);
-      if (!sd || !su) throw new Error('Source sheet not found (delivery / unconfirmed) in: ' + book.getName());
-      var before = { ops: opsAcc.q.rows, unc: uncAcc.q.rows };
-      opsAdd_(opsAcc, readAll_(sd), fmt);   // كل شيت يُقرأ ويُجمَّع ثم يُترك (توفير ذاكرة)
-      uncAdd_(uncAcc, readAll_(su), fmt);
-      if (bi === 0) { var sr = findSheet_(book, CFG.SHEETS.rounds); if (sr) rounds = aggregateRounds_(readAll_(sr)); }
-      sources.push({ name: book.getName(), opsRows: opsAcc.q.rows - before.ops, uncRows: uncAcc.q.rows - before.unc });
-    });
-    var snap = snapshotFromAgg_(opsFinish_(opsAcc), uncFinish_(uncAcc), rounds, new Date().toISOString(), sources);
-    var json = JSON.stringify(snap), rows = [];
-    for (var i = 0; i < json.length; i += CFG.CHUNK) rows.push([json.substr(i, CFG.CHUNK)]);
-    var out = findSheet_(ss, CFG.SNAPSHOT_SHEET) || ss.insertSheet(CFG.SNAPSHOT_SHEET);
-    out.clearContents();
-    out.getRange(1, 1, 1, 3).setValues([[snap.generatedAt, rows.length, json.length]]);
-    out.getRange(2, 1, rows.length, 1).setNumberFormat('@').setValues(rows);
-    SpreadsheetApp.flush();
-    return { ok: true, chunks: rows.length, chars: json.length };
-  } finally { lock.releaseLock(); }
+/* ---------- تخزين JSON مقسّم على خلايا داخل ورقة ---------- */
+function writeJsonSheet_(ss, name, json, hide) {
+  var rows = [];
+  for (var i = 0; i < json.length; i += CFG.CHUNK) rows.push([json.substr(i, CFG.CHUNK)]);
+  var out = findSheet_(ss, name) || ss.insertSheet(name);
+  out.clearContents();
+  out.getRange(1, 1, 1, 3).setValues([[new Date().toISOString(), rows.length, json.length]]);
+  if (rows.length) out.getRange(2, 1, rows.length, 1).setNumberFormat('@').setValues(rows);
+  if (hide) { try { out.hideSheet(); } catch (e) {} }
+  return rows.length;
 }
-
-function readSnapshot_() {
-  var out = findSheet_(SpreadsheetApp.getActiveSpreadsheet(), CFG.SNAPSHOT_SHEET);
+function readJsonSheet_(ss, name) {
+  var out = findSheet_(ss, name);
   if (!out || out.getLastRow() < 2) return null;
   var n = Number(out.getRange(1, 2).getValue());
   return out.getRange(2, 1, n, 1).getValues().map(function (r) { return r[0]; }).join('');
 }
 
+/* ---------- دمج نتائج الأجزاء (دالة نقية قابلة للاختبار) ---------- */
+function sumInto_(dst, src) { Object.keys(src || {}).forEach(function (k) { dst[k] = (dst[k] || 0) + src[k]; }); }
+/** parts: [{facts, days, uniq, monthRange, otherClasses?, quality}] — الأيام/البوالص تُجمع كأعداد؛ التداخل بين الأجزاء يُسجَّل في overlap */
+function mergeAgg_(parts, keyLen) {
+  var facts = {}, days = {}, uniq = {}, mr = {}, oc = {}, q = {}, overlap = [];
+  parts.forEach(function (p) {
+    p.facts.forEach(function (r) {
+      var k = r.slice(0, keyLen).join('\u0001');
+      facts[k] = (facts[k] || 0) + r[keyLen];
+    });
+    [['days', days], ['uniq', uniq]].forEach(function (pair) {
+      Object.keys(p[pair[0]] || {}).forEach(function (k) {
+        if (pair[1][k] != null) overlap.push(pair[0] + ':' + k);
+        pair[1][k] = (pair[1][k] || 0) + p[pair[0]][k];
+      });
+    });
+    Object.keys(p.monthRange || {}).forEach(function (m) {
+      var o = mr[m] || (mr[m] = { from: p.monthRange[m].from, to: p.monthRange[m].to });
+      if (p.monthRange[m].from < o.from) o.from = p.monthRange[m].from;
+      if (p.monthRange[m].to > o.to) o.to = p.monthRange[m].to;
+    });
+    sumInto_(oc, p.otherClasses); sumInto_(q, p.quality);
+  });
+  var out = Object.keys(facts).map(function (k) { var a = k.split('\u0001'); return a.slice(0, keyLen).map(function (v, i) { return v; }).concat([facts[k]]); });
+  return { facts: out, days: days, uniq: uniq, monthRange: mr, otherClasses: oc, quality: q, overlap: overlap };
+}
+/** facts تُخزَّن نصوصًا؛ نعيد الأعمدة الرقمية لأرقام بعد الدمج */
+function mergeOps_(parts) { var m = mergeAgg_(parts, 10); m.facts.forEach(function (r) { r[7] = +r[7]; r[8] = +r[8]; }); return m; }
+function mergeUnc_(parts) { var m = mergeAgg_(parts, 6); m.facts.forEach(function (r) { r[5] = +r[5]; }); return m; }
+
+/* ---------- البناء على خطوات (كل خطوة تنتهي في أقل من 6 دقائق) ---------- */
+function bookAt_(i) { return i === 0 ? SpreadsheetApp.getActiveSpreadsheet() : SpreadsheetApp.openById(CFG.EXTRA_SPREADSHEET_IDS[i - 1]); }
+function buildSteps_() {
+  var steps = [], n = 1 + (CFG.EXTRA_SPREADSHEET_IDS || []).length;
+  for (var i = 0; i < n; i++) { steps.push({ t: 'part', book: i, kind: 'ops' }); steps.push({ t: 'part', book: i, kind: 'unc' }); }
+  steps.push({ t: 'merge' });
+  return steps;
+}
+function partName_(i, kind) { return 'DASH_PART_' + i + '_' + kind; }
+
+function runPart_(step) {
+  var book = bookAt_(step.book), tz = book.getSpreadsheetTimeZone();
+  var fmt = function (d) { return Utilities.formatDate(d, tz, 'yyyy-MM-dd'); };
+  var sh = findSheet_(book, step.kind === 'ops' ? CFG.SHEETS.delivery : CFG.SHEETS.unconfirmed);
+  if (!sh) throw new Error('Source sheet not found in: ' + book.getName() + ' (' + step.kind + ')');
+  var res = step.kind === 'ops' ? aggregateOps_(readAll_(sh), fmt) : aggregateUnconfirmed_(readAll_(sh), fmt);
+  res.source = book.getName();
+  res.quality = res.quality || {};
+  writeJsonSheet_(SpreadsheetApp.getActiveSpreadsheet(), partName_(step.book, step.kind), JSON.stringify(res), true);
+}
+function runMerge_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet(), steps = buildSteps_(), opsP = [], uncP = [], sources = {};
+  steps.forEach(function (st) {
+    if (st.t !== 'part') return;
+    var js = readJsonSheet_(ss, partName_(st.book, st.kind));
+    if (!js) throw new Error('Missing part: ' + partName_(st.book, st.kind) + ' — run buildSnapshot() again');
+    var o = JSON.parse(js);
+    (st.kind === 'ops' ? opsP : uncP).push(o);
+    var s = sources[st.book] || (sources[st.book] = { name: o.source });
+    s[st.kind === 'ops' ? 'opsRows' : 'uncRows'] = (o.quality && o.quality.rows) || 0;
+  });
+  var ops = mergeOps_(opsP), unc = mergeUnc_(uncP);
+  var sr = findSheet_(ss, CFG.SHEETS.rounds), rounds = sr ? aggregateRounds_(readAll_(sr)) : null;
+  var list = Object.keys(sources).map(function (k) { return sources[k]; });
+  var snap = snapshotFromAgg_(ops, unc, rounds, new Date().toISOString(), list);
+  snap.quality.overlap = ops.overlap.concat(unc.overlap);   // أيام/بوالص مكررة بين الشيتين (يجب أن تكون فارغة)
+  var json = JSON.stringify(snap), chunks = writeJsonSheet_(ss, CFG.SNAPSHOT_SHEET, json, false);
+  SpreadsheetApp.flush();
+  return { ok: true, chunks: chunks, chars: json.length, sources: list, overlap: snap.quality.overlap.length };
+}
+
+var PROP_STEP = 'BUILD_STEP';
+/** ينفّذ الخطوات المتبقية؛ يتوقف قبل نفاد الوقت ويجدول نفسه للاستكمال بعد دقيقة */
+function runSteps_() {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) throw new Error('Another build is running');
+  try {
+    var props = PropertiesService.getScriptProperties(), steps = buildSteps_(), t0 = Date.now(), last = null;
+    var cur = Number(props.getProperty(PROP_STEP) || 0);
+    while (cur < steps.length) {
+      // لا نبدأ خطوة جديدة بعد مرور 3 دقائق (أطول خطوة قد تحتاج حتى ~3 دقائق)
+      if (cur > 0 && Date.now() - t0 > 150000) break;
+      var st = steps[cur];
+      if (st.t === 'part') runPart_(st); else last = runMerge_();
+      cur++; props.setProperty(PROP_STEP, String(cur));
+    }
+    if (cur >= steps.length) { props.deleteProperty(PROP_STEP); return last || { ok: true }; }
+    scheduleContinue_();
+    return { ok: true, pending: true, step: cur, of: steps.length };
+  } finally { lock.releaseLock(); }
+}
+function scheduleContinue_() {
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'buildContinue') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('buildContinue').timeBased().after(60 * 1000).create();
+}
+function buildContinue() {
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'buildContinue') ScriptApp.deleteTrigger(t); });
+  return runSteps_();
+}
+/** بناء جديد من الصفر (يدوي / كل ساعة) */
+function buildSnapshot() {
+  PropertiesService.getScriptProperties().deleteProperty(PROP_STEP);
+  return runSteps_();
+}
+/** من الداشبورد: يبدأ البناء في الخلفية ولا ينتظره */
+function startBuildAsync_() {
+  var props = PropertiesService.getScriptProperties();
+  if (props.getProperty(PROP_STEP) != null) return false;   // بناء جارٍ
+  props.setProperty(PROP_STEP, '0');
+  scheduleContinue_();
+  return true;
+}
+
+function readSnapshot_() { return readJsonSheet_(SpreadsheetApp.getActiveSpreadsheet(), CFG.SNAPSHOT_SHEET); }
+
 function doGet(e) {
   var body, warn = '';
   try {
-    // ?action=refresh -> يعيد بناء الـ Snapshot أولًا ثم يرجّعه (زر «تحديث» في الداشبورد)
-    if (e && e.parameter && e.parameter.action === 'refresh') {
-      try { buildSnapshot(); }
-      catch (err) {
-        // لو بناء آخر شغّال حاليًا نرجّع آخر Snapshot متاح مع تنبيه، وأي خطأ آخر يُرجَّع كما هو
-        if (String(err && err.message) !== 'Another build is running') throw err;
-        warn = 'build-in-progress';
-      }
-    }
+    // ?action=refresh -> يبدأ إعادة البناء في الخلفية (يستغرق عدة دقائق) ويرجّع آخر Snapshot متاح فورًا
+    if (e && e.parameter && e.parameter.action === 'refresh') { startBuildAsync_(); warn = 'build-in-progress'; }
     var json = readSnapshot_();
     body = json
       ? '{"ok":true' + (warn ? ',"warn":"' + warn + '"' : '') + ',"data":' + json + '}'
