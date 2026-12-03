@@ -349,8 +349,9 @@ function runMerge_() {
   return { ok: true, chunks: chunks, chars: json.length, sources: list, overlap: snap.quality.overlap.length };
 }
 
-var PROP_STEP = 'BUILD_STEP';
-/** ينفّذ الخطوات المتبقية؛ يتوقف قبل نفاد الوقت ويجدول نفسه للاستكمال بعد دقيقة */
+var PROP_STEP = 'BUILD_STEP', PROP_TRY = 'BUILD_TRY', PROP_ERR = 'BUILD_ERROR';
+/** ينفّذ الخطوات المتبقية؛ يتوقف قبل نفاد الوقت ويجدول نفسه للاستكمال بعد دقيقة.
+ *  قبل كل خطوة تُجدول «شبكة أمان» بعد 7 دقائق، فلو انقطع التنفيذ (Timed Out) يستكمل تلقائيًا من آخر خطوة منتهية. */
 function runSteps_() {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) throw new Error('Another build is running');
@@ -358,28 +359,41 @@ function runSteps_() {
     var props = PropertiesService.getScriptProperties(), steps = buildSteps_(), t0 = Date.now(), last = null;
     var cur = Number(props.getProperty(PROP_STEP) || 0);
     while (cur < steps.length) {
-      // لا نبدأ خطوة جديدة بعد مرور 3 دقائق (أطول خطوة قد تحتاج حتى ~3 دقائق)
+      // لا نبدأ خطوة جديدة بعد مرور 150 ثانية
       if (cur > 0 && Date.now() - t0 > 150000) break;
+      var tries = (props.getProperty(PROP_TRY) || '').split(':'), n = tries[0] === String(cur) ? Number(tries[1]) + 1 : 1;
+      if (n > 3) {
+        props.setProperty(PROP_ERR, 'Step ' + cur + ' failed/timed out ' + (n - 1) + ' times');
+        clearContinue_(); throw new Error('Build stopped: step ' + cur + ' did not finish after 3 attempts');
+      }
+      props.setProperty(PROP_TRY, cur + ':' + n);
+      scheduleContinue_(7 * 60 * 1000);          // شبكة أمان
       var st = steps[cur];
       if (st.t === 'part') runPart_(st); else last = runMerge_();
       cur++; props.setProperty(PROP_STEP, String(cur));
     }
-    if (cur >= steps.length) { props.deleteProperty(PROP_STEP); return last || { ok: true }; }
-    scheduleContinue_();
+    if (cur >= steps.length) { props.deleteProperty(PROP_STEP); props.deleteProperty(PROP_TRY); props.deleteProperty(PROP_ERR); clearContinue_(); return last || { ok: true }; }
+    scheduleContinue_(60 * 1000);
     return { ok: true, pending: true, step: cur, of: steps.length };
   } finally { lock.releaseLock(); }
 }
-function scheduleContinue_() {
+function clearContinue_() {
   ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'buildContinue') ScriptApp.deleteTrigger(t); });
-  ScriptApp.newTrigger('buildContinue').timeBased().after(60 * 1000).create();
 }
+function scheduleContinue_(ms) { clearContinue_(); ScriptApp.newTrigger('buildContinue').timeBased().after(ms).create(); }
 function buildContinue() {
-  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'buildContinue') ScriptApp.deleteTrigger(t); });
-  return runSteps_();
+  clearContinue_();
+  try { return runSteps_(); }
+  catch (err) {
+    // القفل مشغول (تنفيذ آخر يعمل الآن): نعيد المحاولة بعد دقيقتين بدل أن تموت السلسلة
+    if (String(err && err.message) === 'Another build is running') { scheduleContinue_(120 * 1000); return { ok: true, waiting: true }; }
+    throw err;
+  }
 }
 /** بناء جديد من الصفر (يدوي / كل ساعة) */
 function buildSnapshot() {
-  PropertiesService.getScriptProperties().deleteProperty(PROP_STEP);
+  var props = PropertiesService.getScriptProperties();
+  props.deleteProperty(PROP_STEP); props.deleteProperty(PROP_TRY); props.deleteProperty(PROP_ERR);
   return runSteps_();
 }
 /** من الداشبورد: يبدأ البناء في الخلفية ولا ينتظره */
@@ -387,7 +401,7 @@ function startBuildAsync_() {
   var props = PropertiesService.getScriptProperties();
   if (props.getProperty(PROP_STEP) != null) return false;   // بناء جارٍ
   props.setProperty(PROP_STEP, '0');
-  scheduleContinue_();
+  scheduleContinue_(5 * 1000);
   return true;
 }
 
