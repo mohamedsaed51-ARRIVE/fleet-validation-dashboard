@@ -411,7 +411,7 @@ function doGet(e) {
   var body, warn = '';
   try {
     // ?action=refresh -> يبدأ إعادة البناء في الخلفية (يستغرق عدة دقائق) ويرجّع آخر Snapshot متاح فورًا
-    if (e && e.parameter && e.parameter.action === 'refresh') { startBuildAsync_(); warn = 'build-in-progress'; }
+    if (e && e.parameter && e.parameter.action === 'refresh') { warn = startBuildAsync_() ? 'build-started' : 'build-in-progress'; }
     var json = readSnapshot_();
     body = json
       ? '{"ok":true' + (warn ? ',"warn":"' + warn + '"' : '') + ',"data":' + json + '}'
