@@ -56,6 +56,11 @@ function findCols_(headerRow, spec) {
   });
   return { idx: idx, missing: missing };
 }
+/** تسمية الشهر: لو العمود نص نستخدمه، ولو تاريخ (قيمة الخلية Date) نستخدم شهر «تاريخ السحب» الفعلي yyyy-mm */
+function monthKey_(raw, date) {
+  if (Object.prototype.toString.call(raw) === '[object Date]') return date ? date.slice(0, 7) : 'غير محدد';
+  return clean_(raw).toUpperCase() || (date ? date.slice(0, 7) : 'غير محدد');
+}
 function pad2_(n) { n = String(n); return n.length < 2 ? '0' + n : n; }
 
 /** يرجّع yyyy-mm-dd أو '' — يقبل Date أو "2026/08/01" أو "7/29/2026" (M/D/Y) */
@@ -100,7 +105,7 @@ function opsAdd_(acc, values, fmtDate) {
     var date = c.date != null ? dateKey_(row[c.date], fmtDate) : '';
     if (!branch && !emp && !clsRaw && !awb && !date) { q.blankRows++; continue; }
     q.rows++;
-    var m = (c.month != null ? clean_(row[c.month]).toUpperCase() : '') || (date ? date.slice(0, 7) : 'غير محدد');
+    var m = monthKey_(c.month != null ? row[c.month] : '', date);
     if (!date) q.noDate++;
     var cls = normText_(clsRaw), sec;
     if (CFG.CANCEL_CLASS_RE.test(cls)) sec = 'cancel';
@@ -152,7 +157,7 @@ function uncAdd_(acc, values, fmtDate) {
     var date = c.date != null ? dateKey_(row[c.date], fmtDate) : '';
     if (!branch && !st && !awb && !date) { q.blankRows++; continue; }
     q.rows++;
-    var m = (c.month != null ? clean_(row[c.month]).toUpperCase() : '') || (date ? date.slice(0, 7) : 'غير محدد');
+    var m = monthKey_(c.month != null ? row[c.month] : '', date);
     if (!date) q.noDate++;
     var rv = row[c.review], rev;
     if (rv === true) rev = 'TRUE'; else if (rv === false) rev = 'FALSE';
