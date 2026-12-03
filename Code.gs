@@ -1,6 +1,6 @@
 /**
  * ARRIVE — Fleet Validation Dashboard API (Google Apps Script)
- * الشيت: "Validation Monthly Report - Fleet 8-9"
+ * الشيت الأساسي: "Validation Monthly Report - 8-9-10" + شيت إضافي (CFG.EXTRA_SPREADSHEET_IDS) "11- 12" بنفس الهيكل
  *
  * التصميم: التجميع يتم هنا (74 ألف صف + 5 آلاف) وليس في المتصفح.
  *   buildSnapshot()  -> يقرأ الأوراق الخام (قراءة فقط) ويكتب JSON مجمّع في ورقة DASH_SNAPSHOT
@@ -16,6 +16,9 @@
 var CFG = {
   SHEETS: { delivery: 'مشاكل التسليم', unconfirmed: 'لم يتم التاكيد', rounds: 'round' },
   SNAPSHOT_SHEET: 'DASH_SNAPSHOT',
+  // شيتات إضافية بنفس الهيكل (نفس أسماء الأوراق والأعمدة) — البيانات تُجمَّع مع الشيت الحالي.
+  // الشيت الحالي (المربوط به السكريبت) = 8-9-10 ، والإضافي = 11-12
+  EXTRA_SPREADSHEET_IDS: ['1Y4uZE2H483xO7TbqDeyom2feBrVV4uSSc0rpxK91A3Q'],
   CHUNK: 40000,              // حد الخلية 50,000 حرف
   VERSION: 1,
   // أسماء الأعمدة (تُقارن بعد تنظيف المسافات وتوحيد الألف/الياء/التاء المربوطة)
@@ -78,13 +81,18 @@ function trackMonth_(mr, m, d) {
 }
 
 /** ورقة مشاكل التسليم + الإلغاءات (نفس الورقة، التمييز بعمود تصنيف) */
-function aggregateOps_(values, fmtDate) {
+function opsNew_() {
+  return { facts: {}, days: {}, uniq: {}, monthRange: {}, otherCls: {},
+    q: { rows: 0, blankRows: 0, unclassified: 0, otherClass: 0, finalOther: 0, noDate: 0, roundFilled: 0, noBranch: 0, noEmp: 0 } };
+}
+function aggregateOps_(values, fmtDate) { var a = opsNew_(); opsAdd_(a, values, fmtDate); return opsFinish_(a); }
+/** يضيف ورقة (مصفوفة صفوف بأول صف عناوين) إلى المُجمِّع — يمكن استدعاؤها لعدة شيتات */
+function opsAdd_(acc, values, fmtDate) {
   var f = findCols_(values[0] || [], CFG.DELIVERY_COLS);
   var need = ['branch', 'emp', 'final', 'cls'].filter(function (k) { return f.idx[k] == null; });
   if (need.length || (f.idx.month == null && f.idx.date == null))
     throw new Error('Delivery sheet: missing columns -> ' + f.missing.join(', '));
-  var c = f.idx, facts = {}, days = {}, uniq = {}, monthRange = {}, otherCls = {};
-  var q = { rows: 0, blankRows: 0, unclassified: 0, otherClass: 0, finalOther: 0, noDate: 0, roundFilled: 0, noBranch: 0, noEmp: 0 };
+  var c = f.idx, facts = acc.facts, days = acc.days, uniq = acc.uniq, monthRange = acc.monthRange, otherCls = acc.otherCls, q = acc.q;
   for (var r = 1; r < values.length; r++) {
     var row = values[r];
     var branch = clean_(row[c.branch]), emp = clean_(row[c.emp]), clsRaw = clean_(row[c.cls]);
@@ -116,6 +124,9 @@ function aggregateOps_(values, fmtDate) {
     if (awb) addSet_(uniq, sk, awb);
     trackMonth_(monthRange, m, date);
   }
+}
+function opsFinish_(acc) {
+  var facts = acc.facts, days = acc.days, uniq = acc.uniq, monthRange = acc.monthRange, otherCls = acc.otherCls, q = acc.q;
   var out = Object.keys(facts).map(function (k) { var p = k.split('\u0001'); return [p[0], p[1], p[2], p[3], p[4], p[5], p[6], +p[7], +p[8], p[9], facts[k]]; });
   var dayCnt = {}, uniqCnt = {};
   Object.keys(days).forEach(function (k) { dayCnt[k] = Object.keys(days[k]).length; });
@@ -124,13 +135,16 @@ function aggregateOps_(values, fmtDate) {
 }
 
 /** ورقة لم يتم التأكيد */
-function aggregateUnconfirmed_(values, fmtDate) {
+function uncNew_() {
+  return { facts: {}, days: {}, uniq: {}, monthRange: {}, q: { rows: 0, blankRows: 0, reviewOther: 0, reviewBlank: 0, noDate: 0 } };
+}
+function aggregateUnconfirmed_(values, fmtDate) { var a = uncNew_(); uncAdd_(a, values, fmtDate); return uncFinish_(a); }
+function uncAdd_(acc, values, fmtDate) {
   var f = findCols_(values[0] || [], CFG.UNCONF_COLS);
   var need = ['branch', 'status', 'review'].filter(function (k) { return f.idx[k] == null; });
   if (need.length || (f.idx.month == null && f.idx.date == null))
     throw new Error('Unconfirmed sheet: missing columns -> ' + f.missing.join(', '));
-  var c = f.idx, facts = {}, days = {}, uniq = {}, monthRange = {};
-  var q = { rows: 0, blankRows: 0, reviewOther: 0, reviewBlank: 0, noDate: 0 };
+  var c = f.idx, facts = acc.facts, days = acc.days, uniq = acc.uniq, monthRange = acc.monthRange, q = acc.q;
   for (var r = 1; r < values.length; r++) {
     var row = values[r];
     var branch = clean_(row[c.branch]), st = clean_(row[c.status]);
@@ -152,6 +166,9 @@ function aggregateUnconfirmed_(values, fmtDate) {
     if (awb) addSet_(uniq, m, awb);
     trackMonth_(monthRange, m, date);
   }
+}
+function uncFinish_(acc) {
+  var facts = acc.facts, days = acc.days, uniq = acc.uniq, monthRange = acc.monthRange, q = acc.q;
   var out = Object.keys(facts).map(function (k) { var p = k.split('\u0001'); return [p[0], p[1], p[2], p[3], p[4], +p[5], facts[k]]; });
   var dayCnt = {}, uniqCnt = {};
   Object.keys(days).forEach(function (k) { dayCnt[k] = Object.keys(days[k]).length; });
@@ -188,6 +205,9 @@ function buildSnapshotObject_(sheetValues, fmtDate, nowIso) {
   var ops = aggregateOps_(sheetValues.delivery, fmtDate);
   var unc = aggregateUnconfirmed_(sheetValues.unconfirmed, fmtDate);
   var rounds = sheetValues.rounds ? aggregateRounds_(sheetValues.rounds) : null;
+  return snapshotFromAgg_(ops, unc, rounds, nowIso, null);
+}
+function snapshotFromAgg_(ops, unc, rounds, nowIso, sources) {
   var months = {};
   [ops.monthRange, unc.monthRange].forEach(function (mr) {
     Object.keys(mr).forEach(function (m) {
@@ -207,6 +227,7 @@ function buildSnapshotObject_(sheetValues, fmtDate, nowIso) {
     days: { ops: ops.days, unc: unc.days },
     uniq: { ops: ops.uniq, unc: unc.uniq },
     rounds: rounds,
+    sources: sources,
     quality: { ops: ops.quality, unc: unc.quality, otherClasses: ops.otherClasses },
     assumptions: {
       cancelClassRe: String(CFG.CANCEL_CLASS_RE), deliveryClassRe: String(CFG.DELIVERY_CLASS_RE), fakeRe: String(CFG.FAKE_RE)
@@ -238,11 +259,22 @@ function buildSnapshot() {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) throw new Error('Another build is running');
   try {
-    var ss = SpreadsheetApp.getActiveSpreadsheet(), tz = ss.getSpreadsheetTimeZone();
-    var fmt = function (d) { return Utilities.formatDate(d, tz, 'yyyy-MM-dd'); };
-    var sd = findSheet_(ss, CFG.SHEETS.delivery), su = findSheet_(ss, CFG.SHEETS.unconfirmed), sr = findSheet_(ss, CFG.SHEETS.rounds);
-    if (!sd || !su) throw new Error('Source sheet not found (delivery / unconfirmed)');
-    var snap = buildSnapshotObject_({ delivery: readAll_(sd), unconfirmed: readAll_(su), rounds: sr ? readAll_(sr) : null }, fmt, new Date().toISOString());
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var books = [ss];
+    (CFG.EXTRA_SPREADSHEET_IDS || []).forEach(function (id) { if (id) books.push(SpreadsheetApp.openById(id)); });
+    var opsAcc = opsNew_(), uncAcc = uncNew_(), rounds = null, sources = [];
+    books.forEach(function (book, bi) {
+      var tz = book.getSpreadsheetTimeZone();
+      var fmt = function (d) { return Utilities.formatDate(d, tz, 'yyyy-MM-dd'); };
+      var sd = findSheet_(book, CFG.SHEETS.delivery), su = findSheet_(book, CFG.SHEETS.unconfirmed);
+      if (!sd || !su) throw new Error('Source sheet not found (delivery / unconfirmed) in: ' + book.getName());
+      var before = { ops: opsAcc.q.rows, unc: uncAcc.q.rows };
+      opsAdd_(opsAcc, readAll_(sd), fmt);   // كل شيت يُقرأ ويُجمَّع ثم يُترك (توفير ذاكرة)
+      uncAdd_(uncAcc, readAll_(su), fmt);
+      if (bi === 0) { var sr = findSheet_(book, CFG.SHEETS.rounds); if (sr) rounds = aggregateRounds_(readAll_(sr)); }
+      sources.push({ name: book.getName(), opsRows: opsAcc.q.rows - before.ops, uncRows: uncAcc.q.rows - before.unc });
+    });
+    var snap = snapshotFromAgg_(opsFinish_(opsAcc), uncFinish_(uncAcc), rounds, new Date().toISOString(), sources);
     var json = JSON.stringify(snap), rows = [];
     for (var i = 0; i < json.length; i += CFG.CHUNK) rows.push([json.substr(i, CFG.CHUNK)]);
     var out = findSheet_(ss, CFG.SNAPSHOT_SHEET) || ss.insertSheet(CFG.SNAPSHOT_SHEET);
