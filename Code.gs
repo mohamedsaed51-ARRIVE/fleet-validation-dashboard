@@ -399,12 +399,18 @@ function buildSnapshot() {
 /** من الداشبورد: يبدأ البناء في الخلفية ولا ينتظره */
 function startBuildAsync_() {
   var props = PropertiesService.getScriptProperties();
+  if (props.getProperty(PROP_ERR)) { props.deleteProperty(PROP_STEP); props.deleteProperty(PROP_TRY); props.deleteProperty(PROP_ERR); }   // بناء سابق فشل: نبدأ من جديد
   if (props.getProperty(PROP_STEP) != null) return false;   // بناء جارٍ
   props.setProperty(PROP_STEP, '0');
   scheduleContinue_(5 * 1000);
   return true;
 }
 
+/** هل يوجد بناء جارٍ (خطوات متبقية)؟ */
+function isBuilding_() {
+  var p = PropertiesService.getScriptProperties();
+  return p.getProperty(PROP_STEP) != null && !p.getProperty(PROP_ERR);
+}
 function readSnapshot_() { return readJsonSheet_(SpreadsheetApp.getActiveSpreadsheet(), CFG.SNAPSHOT_SHEET); }
 
 function doGet(e) {
@@ -414,7 +420,7 @@ function doGet(e) {
     if (e && e.parameter && e.parameter.action === 'refresh') { warn = startBuildAsync_() ? 'build-started' : 'build-in-progress'; }
     var json = readSnapshot_();
     body = json
-      ? '{"ok":true' + (warn ? ',"warn":"' + warn + '"' : '') + ',"data":' + json + '}'
+      ? '{"ok":true' + (warn ? ',"warn":"' + warn + '"' : '') + ',"building":' + (isBuilding_() ? 'true' : 'false') + ',"data":' + json + '}'
       : JSON.stringify({ ok: false, error: 'snapshot-missing: run setupAll() or buildSnapshot()' });
   } catch (err) { body = JSON.stringify({ ok: false, error: String(err && err.message || err) }); }
   return ContentService.createTextOutput(body).setMimeType(ContentService.MimeType.JSON);

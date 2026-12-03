@@ -272,7 +272,7 @@ async function load(rebuild){
   if(!url){ showState('أدخل رابط الـ API من زر «الإعدادات» لبدء عرض البيانات.', true); return; }
   if(rebuild) url += (url.includes('?') ? '&' : '?') + 'action=refresh';
   const btn = $('#btnRefresh'), btnTxt = btn.textContent;
-  if(rebuild){ btn.disabled = true; btn.textContent = 'جارٍ إعادة البناء…'; }
+  if(rebuild){ btn.disabled = true; btn.textContent = 'جارٍ التحديث…'; }
   try{
     const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), rebuild ? 300000 : 120000);
     let res; try{ res = await fetch(url, {cache:'no-store', signal:ctl.signal}); } finally { clearTimeout(t); }
@@ -281,27 +281,38 @@ async function load(rebuild){
     let j; try{ j = JSON.parse(txt); } catch(e){ throw new Error('الاستجابة ليست JSON. بداية الاستجابة: «' + txt.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160) + '». غالبًا: صلاحية النشر ليست Anyone، أو النشر لا يحتوي doGet من Code.gs، أو نسخة نشر قديمة.'); }
     if(!j.ok) throw new Error(j.error || 'خطأ من الـ API');
     D = normalize(j.data); lsSet(LS.data, JSON.stringify(j.data)); render();
-    if(j.warn === 'build-started' || j.warn === 'build-in-progress'){
-      banner((j.warn === 'build-started' ? 'بدأ تحديث البيانات من الشيتين في الخلفية.' : 'يوجد تحديث قيد التنفيذ بالفعل.') +
-        ' يستغرق نحو 8–10 دقائق، وستتحدّث الصفحة تلقائيًا عند اكتماله. المعروض حاليًا آخر بيانات متاحة (' + esc(String(j.data.generatedAt || '').slice(0, 16).replace('T', ' ')) + ' UTC).', 'warn');
+    if(j.building || j.warn === 'build-started' || j.warn === 'build-in-progress'){
+      setBuilding(true, j.data.generatedAt);
       pollBuild(j.data.generatedAt);
-    }
+    } else setBuilding(false);
   }catch(err){
     const cached = lsGet(LS.data);
     if(cached){ try{ D = normalize(JSON.parse(cached)); render(); banner('تعذّر التحديث (' + esc(err.message) + ') — يتم عرض آخر بيانات محفوظة.', 'warn'); return; }catch(e){} }
     showState('تعذّر تحميل البيانات: ' + err.message, true);
-  } finally { btn.disabled = false; btn.textContent = btnTxt; }
+  } finally { if(!isBuilding){ btn.disabled = false; btn.textContent = btnTxt; } }
 }
 /* ينتظر اكتمال البناء الخلفي: يفحص كل 45 ثانية (بدون إعادة رسم) ثم يعيد التحميل عند تغيّر generatedAt */
-let pollTimer = null;
+let pollTimer = null, isBuilding = false;
+/** مؤشر ثابت «جارٍ التحديث» (شريط أعلى الصفحة + الزر) طالما يوجد بناء خلفي */
+function setBuilding(on, gen){
+  isBuilding = on;
+  const btn = $('#btnRefresh');
+  if(on){ btn.disabled = true; btn.textContent = 'جارٍ التحديث…'; }
+  else { btn.disabled = false; btn.textContent = 'تحديث'; }
+  let bar = document.getElementById('buildBar');
+  if(!on){ if(bar) bar.remove(); return; }
+  if(!bar){ bar = document.createElement('div'); bar.id = 'buildBar'; bar.className = 'notice warn'; bar.style.cssText = 'position:sticky;top:0;z-index:50;margin:0'; document.body.prepend(bar); }
+  bar.innerHTML = '⏳ جارٍ تحديث البيانات من الشيتين في الخلفية (نحو 8–10 دقائق) — ستتحدّث الصفحة تلقائيًا عند الاكتمال. المعروض حاليًا آخر بيانات متاحة (' + esc(String(gen || '').slice(0, 16).replace('T', ' ')) + ' UTC).';
+}
 function pollBuild(oldGen){
   clearInterval(pollTimer); let n = 0;
   pollTimer = setInterval(async () => {
-    if(++n > 30){ clearInterval(pollTimer); return; }          // حد أقصى ~22 دقيقة
+    if(++n > 30){ clearInterval(pollTimer); setBuilding(false); return; }          // حد أقصى ~22 دقيقة
     try{
       const res = await fetch(apiUrl(), {cache:'no-store'}); if(!res.ok) return;
       const j = JSON.parse((await res.text()).replace(/^\ufeff/, '').trim());
-      if(j.ok && j.data && j.data.generatedAt !== oldGen){ clearInterval(pollTimer); await load(); banner('تم تحديث البيانات بنجاح.', ''); }
+      if(j.ok && j.data && !j.building && j.data.generatedAt !== oldGen){ clearInterval(pollTimer); setBuilding(false); await load(); banner('تم تحديث البيانات بنجاح.', ''); }
+      else if(j.ok && !j.building && j.data && j.data.generatedAt === oldGen && n > 3){ clearInterval(pollTimer); setBuilding(false); }
     }catch(e){}
   }, 45000);
 }
